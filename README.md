@@ -1,10 +1,52 @@
 # QPASS
 
-QPASS is a **standalone Pareto measurement & audit tool (`Quality`, `Performance`, `Anti-fragility`, `Speed`, `Size`) that runs locally on any repository whether CI exists or not**, with optional CI gating.
+QPASS is a **two-part continuous improvement system** for **Quality**, **Performance**, **Anti-fragility**, **Speed**, and **Size** (`QPASS`) that runs locally on any repository — with or without CI.
+
+1. **Part 1 — Discovery Audit (Finding Pareto Improvements):** A systematic per-domain code and architecture audit that hunts bloat, implicit state machines that can be collapsed/simplified, duplicated logic, dead code, redundant serialization/allocations/locks, and slow build/runtime paths — generating concrete candidate improvements (especially shrinking and speeding up code without regressing quality or anti-fragility).
+2. **Part 2 — Quantitative Gate (`qpass init`, `qpass run`, `qpass gate`):** Empirical before/after measurement proving that changes advance the Pareto frontier with zero regression on guarded metrics. Works locally between any two runs or branches as well as in CI, once at least two measured runs exist.
 
 A change passes the gate only when quality checks pass, at least one axis improves beyond its noise band (or holds in `--mode build`), and no other axis regresses beyond its band.
 
-## Install
+## How the two halves work together
+
+```text
+  [1. Baseline]  qpass init && qpass run --pass daily
+        │
+        ▼
+  [2. Discovery] Part 1 audit (skill/qpass-audit + optional [skills].sweep)
+        │         hunt bloat, state-machine sprawl, duplication, dead code,
+        │         redundant serialization/allocations/locks, slow paths
+        ▼
+  [3. Triage]    qpass disprove --id <id>   ──▶ refute non-reproducible findings
+                 qpass route                ──▶ separate routine fixes vs. escalations
+        │
+        ▼
+  [4. Gate]      apply fix ─▶ qpass run --pass daily ─▶ qpass gate --base previous --head latest
+                 (passes iff quality passes, >=1 axis improves beyond noise, 0 regress)
+```
+
+- **Local-first, CI-optional:** Both the discovery audit (`skill/qpass-audit/`) and the quantitative gate (`qpass`) run completely offline on a developer checkout. CI integration is optional.
+- **Any two runs or branches:** Once `metrics.jsonl` holds at least two measured runs (for example, before and after an improvement or across two branches on the same machine), `qpass gate --base previous --head latest` — or `--base <run-id> --head <run-id>` — produces an objective pass/fail verdict.
+
+## Part 1 — Discovery Audit
+
+The discovery half lives in [skill/qpass-audit/SKILL.md](skill/qpass-audit/SKILL.md) and pairs with the CLI's finding log, disproval, and routing commands. Rather than treating audits as passive test runs, Part 1 actively searches each domain of the repository for structural Pareto gains:
+
+- **Bloat & dead code:** unused modules, unreachable branches, leftover shims, and oversized artifacts or dependencies.
+- **Implicit state machines:** scattered boolean flags, ad-hoc phase variables, or multi-step invariants that can be collapsed into an explicit enum or simpler data flow.
+- **Duplicated logic:** repeated validation, parsing, or error-handling paths that can be unified into one shared helper.
+- **Redundant work:** unnecessary serialization/deserialization, extra clones or heap allocations, coarse or repeated locking, and redundant I/O or subprocess spawns.
+- **Slow build & runtime paths:** heavy compile-time fan-out (`crate_edges`, `module_edges`, incremental rebuild cost) and hot-path bottlenecks.
+
+Candidate improvements are scored across the five QPASS axes (**Quality**, **Performance**, **Anti-fragility**, **Speed**, **Size**), logged as structured `qpass.finding.v1` records via `qpass log append --kind finding`, verified for reproducibility via `qpass disprove --id <finding-id>`, and routed via `qpass route`.
+
+Repositories can optionally wire house skills in `qpass.toml` under `[skills]` (`sweep`, `fix`, `escalate_via`, `lesson`, `notes`), or run `skill/qpass-audit/SKILL.md` standalone on any codebase.
+
+## Part 2 — Quantitative Gate
+
+The `qpass` binary handles initialization, scoped change detection, noise-banded measurement, locking, checkpoint/resume, and empirical gating.
+
+### Install
 
 From a checkout of this repository:
 
@@ -16,14 +58,18 @@ That installs two binaries, `qpass` and `cargo-qpass`. `cargo qpass …` and `qp
 
 `audit_type` in `qpass.toml` names what is audited. `software` is implemented; `model` and `ui` are reserved (a config may name them, its metrics run, and the report notes the type is not implemented). Any other name is refused. Every log row carries its type, and the gate never compares rows of two types: `previous` skips runs of another type, and two named runs of different types cannot be judged.
 
-## Quick start in any repository
+### Quick start in any repository
 
 ```text
 cd /path/to/repo
 qpass init
-qpass run --pass daily
+qpass run --pass daily        # run 1: baseline before changes
+# ... run Part 1 discovery audit and apply an improvement ...
+qpass run --pass daily        # run 2: measure after changes
 qpass gate --base previous --head latest
 ```
+
+`qpass gate` requires at least two measured runs in `.qpass/metrics.jsonl` (so it can compare a baseline against a head). To compare two branches or commits locally, run `qpass run` on the base branch/commit, switch and apply changes, run `qpass run` again, and run `qpass gate --base previous --head latest` (or pass explicit run IDs).
 
 `qpass init` writes `qpass.toml` (without overwriting an existing one) and ensures `.qpass/` is listed in `.gitignore`. It auto-detects the repository ecosystem:
 
@@ -59,26 +105,26 @@ One run per checkout: `qpass run` takes `.qpass/run.lock` with an exclusive crea
 
 ## Commands
 
-Every command prints pretty JSON by default, accepts `--json` for a single-line `qpass.cli.v1` envelope, or accepts `--human` for a concise human-readable summary. The gate exits `0` when the change passes, `1` when it fails, and `2` when it cannot judge (including missing run ids). Other commands exit `0` on success and `1` on a broken run or bad invocation (`complain` exits `2` on an empty sentence).
+Every command prints pretty JSON by default, accepts `--json` for a single-line `qpass.cli.v1` envelope, or accepts `--human` for a concise human-readable summary. Global flags `--root <PATH>` and `--offline` work across commands. The gate exits `0` when the change passes, `1` when it fails, and `2` when it cannot judge (including missing run ids or fewer than two measured runs). Other commands exit `0` on success and `1` on a broken run or bad invocation (`complain` exits `2` on an empty sentence).
 
 A run that stops before it finishes (out of budget) exits `1` with `ok: false`; `--resume` continues it, and `--fresh` starts a clean run without inheriting unfinished state. The budget holds inside the measure step too: each command's timeout is the smaller of `command_timeout_sec` and what remains of the budget. Commands stopped or skipped by the budget are `unmeasured` with `run budget exhausted`, and `--resume` re-measures only those.
 
 `qpass gate --base previous --head latest` judges the newest measured run against the measured run before it from the same pass on the same machine. A daily run on unchanged content after a completed run records a no-op row (`--fresh` and unfinished/budget-exceeded prior runs always measure); `latest` skips no-op rows, and passing a no-op run id or `--base latest --head latest` cannot judge and names the measured run or flag to use instead.
 
 ```text
-qpass init [--json | --human]
-qpass run --pass daily|full [--resume] [--fresh] [--budget-sec N] [--jobs N] [--tokens N] [--offline] [--json | --human]
-qpass scope [--json | --human]
-qpass measure [--axis AXIS] [--tier N] [--json | --human]
-qpass gate --base RUN|previous --head RUN|latest [--mode audit|build] [--json | --human]
+qpass init [--root PATH] [--json | --human]
+qpass run [--pass daily|full] [--resume] [--fresh] [--budget-sec N] [--jobs N] [--tokens N] [--offline] [--root PATH] [--json | --human]
+qpass scope [--root PATH] [--json | --human]
+qpass measure [--axis AXIS] [--tier N] [--jobs N] [--offline] [--root PATH] [--json | --human]
+qpass gate --base RUN|previous --head RUN|latest [--mode audit|build] [--root PATH] [--json | --human]
 qpass log append --kind finding|metrics    # one JSON object on stdin
-qpass log compact
-qpass status [--json | --human]
-qpass check-outputs [--json | --human]
-qpass route [--facts FILE] [--json | --human]
-qpass disprove --id FINDING [--json | --human]
-qpass replay --candidate thresholds.toml [--json | --human]
-qpass complain "SENTENCE" [--session ID] [--project TAG] [--json | --human]
+qpass log compact [--root PATH] [--json | --human]
+qpass status [--root PATH] [--json | --human]
+qpass check-outputs [--root PATH] [--json | --human]
+qpass route [--facts FILE] [--root PATH] [--json | --human]
+qpass disprove --id FINDING [--root PATH] [--json | --human]
+qpass replay --candidate thresholds.toml [--root PATH] [--json | --human]
+qpass complain "SENTENCE" [--session ID] [--project TAG] [--root PATH] [--json | --human]
 ```
 
 ## What is measured
@@ -102,6 +148,7 @@ Cargo policy handles `+toolchain` overrides (e.g. `cargo +nightly build`) and on
 id = "rebuild_s"
 axis = "speed"
 direction = "lower"
+tier = 1
 repeats = 3
 touch = "src/lib.rs"
 command = ["cargo", "build", "--workspace", "--message-format", "json-render-diagnostics"]
@@ -152,7 +199,7 @@ src/audit_type.rs           supported and reserved audit types
 src/init.rs                 ecosystem detection, templates, .gitignore management
 src/lock.rs                 one run per checkout
 src/config.rs               qpass.toml
-skill/qpass-audit/          generic audit skill
+skill/qpass-audit/SKILL.md  discovery + gate audit skill
 tests/fixtures/rust-tiny    Rust daily fixture
 tests/fixtures/plain        command-plugin fixture
 ```
